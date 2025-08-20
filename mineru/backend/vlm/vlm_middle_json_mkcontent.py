@@ -322,6 +322,12 @@ def make_page_to_content_list(page_info, img_bucket_path, page_idx):
             BlockType.TABLE_FOOTNOTE: 3,
     }
 
+    image_sort = {
+            BlockType.IMAGE_CAPTION : 1,
+            BlockType.IMAGE_BODY    : 2,
+            BlockType.IMAGE_FOOTNOTE: 3,
+    }
+
     # Main content
     for blk in page_info["para_blocks"]:
         block_type = blk["type"]
@@ -332,11 +338,30 @@ def make_page_to_content_list(page_info, img_bucket_path, page_idx):
                 para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id)
             )
             continue
+        # elif block_type == BlockType.IMAGE:
+        #     content_id = next(seq_gen)
+        #     page_content.append(
+        #         para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id)
+        #     )
+        #     continue
         elif block_type == BlockType.IMAGE:
-            content_id = next(seq_gen)
-            page_content.append(
-                para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id)
-            )
+            parts = sorted(blk["blocks"], key=lambda b: image_sort[b["type"]])
+            for sub in parts:
+                if sub["type"] == BlockType.IMAGE_CAPTION:
+                    content_id = next(seq_gen)
+                    page_content.append(
+                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id)
+                    )
+                elif sub["type"] == BlockType.IMAGE_BODY:
+                    content_id = next(seq_gen)
+                    page_content.append(
+                        para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id)
+                    )
+                elif sub["type"] == BlockType.IMAGE_FOOTNOTE:
+                    content_id = next(seq_gen)
+                    page_content.append(
+                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id)
+                    )
             continue
 
         elif block_type == BlockType.TABLE:

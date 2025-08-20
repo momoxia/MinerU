@@ -129,6 +129,7 @@ def draw_layout_bbox(pdf_info, pdf_bytes, out_path, filename):
     layout_bbox_list = []
 
     table_type_order = {"table_caption": 1, "table_body": 2, "table_footnote": 3}
+    image_type_order = {"image_caption": 1, "image_body": 2, "image_footnote": 3}
     for page in pdf_info:
         page_block_list = []
         for block in page["para_blocks"]:
@@ -142,7 +143,8 @@ def draw_layout_bbox(pdf_info, pdf_bytes, out_path, filename):
                 bbox = block["bbox"]
                 page_block_list.append(bbox)
             elif block["type"] in [BlockType.IMAGE]:
-                for sub_block in block["blocks"]:
+                sorted_blocks = sorted(block["blocks"], key=lambda x: image_type_order[x["type"]])
+                for sub_block in sorted_blocks:
                     bbox = sub_block["bbox"]
                     page_block_list.append(bbox)
             elif block["type"] in [BlockType.TABLE]:
