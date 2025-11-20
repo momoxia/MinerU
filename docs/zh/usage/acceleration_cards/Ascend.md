@@ -15,7 +15,7 @@ Ascend加速卡支持使用`lmdeploy`或`vllm`进行VLM模型推理加速。请�
 
 ```bash
 wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/china/npu.Dockerfile
-docker build --network=host -t mineru:vllm-latest -f npu.Dockerfile .
+docker build --network=host -t mineru:npu-vllm-latest -f npu.Dockerfile .
 ``` 
 
 ### 2.2 使用 Dockerfile 构建镜像 （lmdeploy）
@@ -24,7 +24,7 @@ docker build --network=host -t mineru:vllm-latest -f npu.Dockerfile .
 wget https://gcore.jsdelivr.net/gh/opendatalab/MinerU@master/docker/china/npu.Dockerfile
 # 将基础镜像从 vllm 切换为 lmdeploy
 sed -i '3s/^/# /' npu.Dockerfile && sed -i '5s/^# //' npu.Dockerfile
-docker build --network=host -t mineru:lmdeploy-latest -f npu.Dockerfile .
+docker build --network=host -t mineru:npu-lmdeploy-latest -f npu.Dockerfile .
 ```
 
 ## 3. 启动 Docker 容器
@@ -50,12 +50,12 @@ docker run -u root --name mineru_docker --privileged=true \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -e MINERU_MODEL_SOURCE=local \
     -e MINERU_LMDEPLOY_DEVICE=ascend \
-    -it mineru:vllm-latest \
+    -it mineru:npu-vllm-latest \
     /bin/bash
 ```
 
 >[!TIP]
-> 请根据实际情况选择使用`lmdeploy`或`vllm`版本的镜像，替换上述命令中的`mineru:vllm-latest`为`mineru:lmdeploy-latest`即可。
+> 请根据实际情况选择使用`lmdeploy`或`vllm`版本的镜像，替换上述命令中的`mineru:npu-vllm-latest`为`mineru:npu-lmdeploy-latest`即可。
 
 执行该命令后，您将进入到Docker容器的交互式终端，您可以直接在容器内运行MinerU相关命令来使用MinerU的功能。
 您也可以直接通过替换`/bin/bash`为服务启动命令来启动MinerU服务，详细说明请参考[通过命令启动服务](https://opendatalab.github.io/MinerU/zh/usage/quick_usage/#apiwebuihttp-clientserver)。
@@ -68,7 +68,7 @@ docker run -u root --name mineru_docker --privileged=true \
   <thead>
     <tr>
       <th rowspan="2" colspan="2">使用场景</th>
-      <th colspan="2">推理引擎</th>
+      <th colspan="2">容器环境</th>
     </tr>
     <tr>
       <th>vllm</th>
