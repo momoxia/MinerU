@@ -109,8 +109,8 @@ def result_to_middle_json(model_output_blocks_list, images_list, pdf_doc, image_
 
     """表格跨页合并"""
     table_enable = get_table_enable(os.getenv('MINERU_VLM_TABLE_ENABLE', 'True').lower() == 'true')
-    if table_enable:
-        cross_page_table_merge(middle_json["pdf_info"])
+    """表格跨页合并"""
+    cross_page_table_merge(middle_json["pdf_info"])
 
     """llm优化标题分级"""
     if heading_level_import_success:

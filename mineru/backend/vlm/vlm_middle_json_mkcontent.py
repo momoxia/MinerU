@@ -339,12 +339,28 @@ def _table_has_body(tbl) -> bool:
 def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index=None, page_size=None):
     para_type = para_block['type']
     para_content = {}
-    if para_type in [BlockType.TEXT, BlockType.LIST, BlockType.INDEX, BlockType.DISCARDED,
+    if para_type in [BlockType.TEXT, BlockType.INDEX, BlockType.DISCARDED,
         BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE,
         BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE]:
         para_content = {
             'type': ContentType.TEXT,
             'text': merge_para_with_text(para_block),
+        }
+    elif para_type == BlockType.LIST:
+        # 新版本 List 结构支持嵌套 blocks
+        list_text = ""
+        # 兼容旧版本 (lines) 和新版本 (blocks)
+        if 'lines' in para_block:
+            list_text = merge_para_with_text(para_block)
+        elif 'blocks' in para_block:
+            for sub_block in para_block['blocks']:
+                 # 递归提取子块文本，确保 merge_para_with_text 能处理
+                 if 'lines' in sub_block:
+                     list_text += merge_para_with_text(sub_block)
+        
+        para_content = {
+            'type': ContentType.TEXT,
+            'text': list_text,
         }
     elif para_type == BlockType.TITLE:
         title_level = get_title_level(para_block)

@@ -1,7 +1,7 @@
 from loguru import logger
 import unicodedata
 import itertools
-
+import re
 
 from mineru.utils.char_utils import full_to_half_exclude_marks, is_hyphen_at_line_end
 from mineru.utils.config_reader import get_latex_delimiter_config
