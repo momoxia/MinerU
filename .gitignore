@@ -50,5 +50,5 @@ debug_utils/
 _build/
 
 
-output/build/
+output/
 mineru.json
