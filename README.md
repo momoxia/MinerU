@@ -1,4 +1,4 @@
-# MinerU Modified (misumi-3.0.9)
+# MinerU Modified (3.0.9)
 
 A fork of [MinerU](https://github.com/opendatalab/MinerU) (upstream 3.0.9) with enhanced content ordering to ensure chunk order matches PDF layout.
 
