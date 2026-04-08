@@ -57,3 +57,5 @@ _build/
 
 
 output/
+mineru.json
+mineru.json.bak

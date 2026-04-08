@@ -1,0 +1,118 @@
+services:
+  mineru-openai-server:
+    # —— 从本地源码构建镜像
+    build:
+      context: ./mineru-modded
+      dockerfile: docker/local/Dockerfile
+    image: mineru-vllm:3.0.9-dev
+    container_name: mineru-openai-server
+    restart: always
+    profiles: ["openai-server"]
+    ports:
+      - "30000:30000"
+    environment:
+      MINERU_MODEL_SOURCE: local
+    # config 本地 热更新进docker
+    volumes:
+      - ./mineru-modded/mineru.json:/root/mineru.json:ro
+      - ./mineru-modded:/app:rw
+
+    entrypoint: mineru-openai-server
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "30000"
+      # --data-parallel-size 2  # If using multiple GPUs, increase throughput using vllm's multi-GPU parallel mode
+      # --gpu-memory-utilization 0.5  # If running on a single GPU and encountering VRAM shortage, reduce the KV cache size by this parameter, if VRAM issues persist, try lowering it further to `0.4` or below.
+
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ipc: host
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:30000/health || exit 1"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+
+  mineru-api:
+    build:
+      context: ./mineru-modded
+      dockerfile: docker/local/Dockerfile
+    image: mineru-api:3.0.9-dev
+    container_name: mineru-api
+    restart: always
+    profiles: ["api"]
+    ports:
+      - "8010:8010"
+    environment:
+      MINERU_MODEL_SOURCE: local
+      MINERU_TABLE_MERGE_ENABLE: "false"
+    # config 本地 热更新进docker
+    volumes:
+      - ./mineru-modded/mineru.json:/root/mineru.json:ro
+      - ./mineru-modded:/app:rw
+
+    entrypoint: mineru-api
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8010"
+      # parameters for vllm-engine
+      # --data-parallel-size 2  # If using multiple GPUs, increase throughput using vllm's multi-GPU parallel mode
+      # --gpu-memory-utilization 0.5  # If running on a single GPU and encountering VRAM shortage, reduce the KV cache size by this parameter, if VRAM issues persist, try lowering it further to `0.4` or below.
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+
+  mineru-gradio:
+    build:
+      context: ./mineru-modded
+      dockerfile: docker/local/Dockerfile
+    image: mineru-gradio:3.0.9-dev
+    container_name: mineru-gradio
+    restart: always
+    profiles: ["gradio"]
+    ports:
+      - "7860:7860"
+    environment:
+      MINERU_MODEL_SOURCE: local
+    # config 本地 热更新进docker
+    volumes:
+      - ./mineru-modded/mineru.json:/root/mineru.json:ro
+      - ./mineru-modded:/app:rw
+
+    entrypoint: mineru-gradio
+    command:
+      --server-name 0.0.0.0
+      --server-port 7860
+      # --enable-api false  # If you want to disable the API, set this to false
+      # --max-convert-pages 20  # If you want to limit the number of pages for conversion, set this to a specific number
+      # parameters for vllm-engine
+      # --data-parallel-size 2  # If using multiple GPUs, increase throughput using vllm's multi-GPU parallel mode
+      # --gpu-memory-utilization 0.5  # If running on a single GPU and encountering VRAM shortage, reduce the KV cache size by this parameter, if VRAM issues persist, try lowering it further to `0.4` or below.
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
