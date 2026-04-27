@@ -874,19 +874,6 @@ def _has_meaningful_text(block) -> bool:
     return True
 
 
-def _table_has_body(tbl) -> bool:
-    for sub in tbl["blocks"]:
-        if sub["type"] != BlockType.TABLE_BODY:
-            continue
-        for ln in sub["lines"]:
-            for sp in ln["spans"]:
-                if sp["type"] != ContentType.TABLE:
-                    continue
-                if sp.get("html") or sp.get("latex") or sp.get("image_path"):
-                    return True
-    return False
-
-
 def _build_bbox(para_bbox, page_size):
     if not para_bbox or not page_size:
         return None
@@ -905,7 +892,9 @@ def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index
     para_content = {}
     if para_type in [BlockType.TEXT, BlockType.LIST, BlockType.INDEX,
                      BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE,
-                     BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE]:
+                     BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE,
+                     BlockType.CHART_CAPTION, BlockType.CHART_FOOTNOTE,
+                     BlockType.CODE_CAPTION, BlockType.CODE_FOOTNOTE]:
         para_content = {
             'type': ContentType.TEXT,
             'text': merge_para_with_text(para_block),
@@ -963,6 +952,21 @@ def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index
                 para_content[BlockType.TABLE_CAPTION].append(merge_para_with_text(block))
             if block['type'] == BlockType.TABLE_FOOTNOTE:
                 para_content[BlockType.TABLE_FOOTNOTE].append(merge_para_with_text(block))
+    elif para_type == BlockType.CHART:
+        para_content = {
+            'type': ContentType.CHART, 'img_path': '',
+            BlockType.CHART_CAPTION: [], BlockType.CHART_FOOTNOTE: [],
+        }
+        for block in para_block.get('blocks', []):
+            if block['type'] == BlockType.CHART_BODY:
+                for line in block['lines']:
+                    for span in line['spans']:
+                        if span['type'] == ContentType.CHART and span.get('image_path', ''):
+                            para_content['img_path'] = f"{img_buket_path}/{span['image_path']}"
+            if block['type'] == BlockType.CHART_CAPTION:
+                para_content[BlockType.CHART_CAPTION].append(merge_para_with_text(block))
+            if block['type'] == BlockType.CHART_FOOTNOTE:
+                para_content[BlockType.CHART_FOOTNOTE].append(merge_para_with_text(block))
     elif para_type == BlockType.CODE:
         para_content = {
             'type': BlockType.CODE, 'sub_type': para_block['sub_type'],
@@ -1006,64 +1010,28 @@ def make_page_to_content_list(page_info, img_bucket_path, page_idx, page_size=No
             para_to_standard_format_v2(d, img_bucket_path, page_idx, content_id, page_size)
         )
 
-    table_sort = {
-        BlockType.TABLE_CAPTION: 1,
-        BlockType.TABLE_BODY: 2,
-        BlockType.TABLE_FOOTNOTE: 3,
+    body_sub_types = {
+        BlockType.IMAGE_BODY, BlockType.TABLE_BODY,
+        BlockType.CHART_BODY, BlockType.CODE_BODY,
     }
-    image_sort = {
-        BlockType.IMAGE_CAPTION: 1,
-        BlockType.IMAGE_BODY: 2,
-        BlockType.IMAGE_FOOTNOTE: 3,
-    }
+    composite_types = {BlockType.IMAGE, BlockType.TABLE, BlockType.CHART, BlockType.CODE}
 
     for blk in page_info.get("para_blocks", []):
         block_type = blk["type"]
         if block_type in (BlockType.TEXT, BlockType.TITLE, BlockType.INTERLINE_EQUATION,
-                          BlockType.LIST, BlockType.INDEX, BlockType.CODE):
+                          BlockType.LIST, BlockType.INDEX):
             content_id = next(seq_gen)
             page_content.append(
                 para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id, page_size)
             )
             continue
-        elif block_type == BlockType.IMAGE:
-            parts = sorted(blk["blocks"], key=lambda b: image_sort.get(b["type"], 99))
-            for sub in parts:
-                if sub["type"] == BlockType.IMAGE_CAPTION:
-                    content_id = next(seq_gen)
-                    page_content.append(
-                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id, page_size)
-                    )
-                elif sub["type"] == BlockType.IMAGE_BODY:
-                    content_id = next(seq_gen)
-                    page_content.append(
-                        para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id, page_size)
-                    )
-                elif sub["type"] == BlockType.IMAGE_FOOTNOTE:
-                    content_id = next(seq_gen)
-                    page_content.append(
-                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id, page_size)
-                    )
-            continue
-        elif block_type == BlockType.TABLE:
-            parts = sorted(blk["blocks"], key=lambda b: table_sort.get(b["type"], 99))
-            for sub in parts:
-                if sub["type"] == BlockType.TABLE_CAPTION:
-                    content_id = next(seq_gen)
-                    page_content.append(
-                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id, page_size)
-                    )
-            if _table_has_body(blk):
+        elif block_type in composite_types:
+            for sub in blk.get("blocks", []):
                 content_id = next(seq_gen)
+                target = blk if sub["type"] in body_sub_types else sub
                 page_content.append(
-                    para_to_standard_format_v2(blk, img_bucket_path, page_idx, content_id, page_size)
+                    para_to_standard_format_v2(target, img_bucket_path, page_idx, content_id, page_size)
                 )
-            for sub in parts:
-                if sub["type"] == BlockType.TABLE_FOOTNOTE:
-                    content_id = next(seq_gen)
-                    page_content.append(
-                        para_to_standard_format_v2(sub, img_bucket_path, page_idx, content_id, page_size)
-                    )
             continue
 
     return [c for c in page_content if c is not None]
