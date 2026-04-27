@@ -1,12 +1,12 @@
-# MinerU Modified (3.0.9)
+# MinerU Modified (3.1.5)
 
-A fork of [MinerU](https://github.com/opendatalab/MinerU) (upstream 3.0.9) with enhanced content ordering to ensure chunk order matches PDF layout.
+A fork of [MinerU](https://github.com/opendatalab/MinerU) (upstream 3.1.5) with enhanced content ordering to ensure chunk order matches PDF layout.
 
 ## Introduction
 
 This modified version ensures **content list chunk order is consistent with PDF layout order**. The key improvement is that extracted content blocks are ordered by their physical position on the page (top-to-bottom, left-to-right), making it easier to reconstruct document structure for downstream tasks.
 
-Based on upstream **MinerU 3.0.9**, which adds SEAL/CHART recognition, DOCX/PPTX parsing, `mineru-router` multi-GPU routing, and many performance improvements over 2.7.
+Based on upstream **MinerU 3.1.5**, which builds on 3.0.9's SEAL/CHART recognition, DOCX/PPTX/XLSX parsing and `mineru-router` multi-GPU routing with further Office document fidelity improvements and multi-process API refinements.
 
 ## Content List Data Structure
 
@@ -104,6 +104,14 @@ Multi GPU (via router):
 - Single `mineru-api`: controlled by `MINERU_API_MAX_CONCURRENT_REQUESTS` (default 3)
 - `mineru-openai-server`: vLLM native batching, concurrency depends on GPU VRAM
 - For higher throughput: use `mineru-router` to scale across multiple GPUs
+
+## What's New in 3.1.5 (vs 3.0.9)
+
+- **Office document parsing**: chart rendering via cached HTML / Excel-bytes fallback; DOCX/PPTX OMML→LaTeX with extended Unicode mapping; PPTX shape-type caching; DOCX broken-link sanitization
+- **Async PDF image loading** and Windows process termination support
+- **API hardening**: async model retrieval, configurable health-failure restart threshold, local API launch modes, timeout handling for result downloads
+- **VLM**: chart image content extraction, embedded table HTML formatting
+- **Misumi fix**: `make_page_to_content_list` content-IDs now strictly track `draw_bbox` numbering for IMAGE/TABLE/CHART/CODE composite blocks (previously misaligned for caption-below figures and silently dropped CHART blocks in vlm)
 
 ## What's New in 3.0.9 (vs 2.7)
 
