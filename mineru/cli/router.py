@@ -1,3 +1,4 @@
+# Copyright (c) Opendatalab. All rights reserved.
 import asyncio
 import json
 import os
@@ -31,6 +32,7 @@ from mineru.cli.api_client import (
     TASK_STATUS_POLL_INTERVAL_SECONDS,
     build_managed_process_popen_kwargs,
     build_http_timeout,
+    build_result_download_timeout,
     find_free_port,
     normalize_base_url,
     stop_managed_process,
@@ -39,6 +41,12 @@ from mineru.cli.api_client import (
 )
 from mineru.cli.api_protocol import API_PROTOCOL_VERSION
 from mineru.cli.common import normalize_upload_filename
+from mineru.cli.public_http_client_policy import (
+    configure_public_http_client_policy,
+    is_public_bind_host,
+    validate_public_http_client_request,
+    warn_if_public_http_client_policy as _warn_if_public_http_client_policy,
+)
 from mineru.cli.vlm_preload import build_local_api_cli_args
 from mineru.version import __version__
 
@@ -62,7 +70,10 @@ LOCAL_GPU_NONE = "none"
 HTTP_RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 UPSTREAM_FAILURE_THRESHOLD = 3
 WORKER_REFRESH_INTERVAL_SECONDS = 2.0
+WORKER_HEALTH_FAILURE_RESTART_THRESHOLD = 5
 MIN_HEALTHY_PROCESSING_WINDOW_SIZE = 1
+MINERU_ROUTER_PUBLIC_BIND_EXPOSED_ENV = "MINERU_ROUTER_PUBLIC_BIND_EXPOSED"
+MINERU_ROUTER_ALLOW_PUBLIC_HTTP_CLIENT_ENV = "MINERU_ROUTER_ALLOW_PUBLIC_HTTP_CLIENT"
 
 
 def utc_now_iso() -> str:
@@ -117,6 +128,14 @@ def get_task_cleanup_interval_seconds() -> int:
 
 def is_task_terminal(status: str) -> bool:
     return status in TASK_TERMINAL_STATES
+
+
+def warn_if_public_http_client_policy(host: str, allow_public_http_client: bool) -> None:
+    _warn_if_public_http_client_policy(
+        service_name="router",
+        host=host,
+        allow_public_http_client=allow_public_http_client,
+    )
 
 
 def cleanup_path(path: str) -> None:
@@ -303,6 +322,7 @@ class ManagedLocalServer:
     connect_host: str = field(init=False)
     base_url: str | None = None
     process: subprocess.Popen[bytes] | None = None
+    process_group_id: int | None = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def __post_init__(self) -> None:
@@ -348,6 +368,7 @@ class ManagedLocalServer:
             env=env,
             **build_managed_process_popen_kwargs(),
         )
+        self.process_group_id = self.process.pid
 
         try:
             await self.wait_until_ready(client)
@@ -386,11 +407,14 @@ class ManagedLocalServer:
 
     def stop(self) -> None:
         process = self.process
+        process_group_id = self.process_group_id
         self.process = None
+        self.process_group_id = None
         try:
-            if process is not None:
+            if process is not None or process_group_id is not None:
                 stop_managed_process(
                     process,
+                    process_group_id=process_group_id,
                     shutdown_timeout_seconds=5,
                     use_stdin_shutdown_watcher=False,
                 )
@@ -594,7 +618,11 @@ class WorkerPool:
             server.last_error = str(exc)
             server.last_checked_at = utc_now_iso()
             server.consecutive_health_failures += 1
-            if server.local_server is not None and server.consecutive_health_failures >= 2:
+            if (
+                server.local_server is not None
+                and server.consecutive_health_failures
+                >= WORKER_HEALTH_FAILURE_RESTART_THRESHOLD
+            ):
                 await self._restart_local_server(server)
             return
 
@@ -603,7 +631,11 @@ class WorkerPool:
             server.healthy = False
             server.last_error = response_detail(response)
             server.consecutive_health_failures += 1
-            if server.local_server is not None and server.consecutive_health_failures >= 2:
+            if (
+                server.local_server is not None
+                and server.consecutive_health_failures
+                >= WORKER_HEALTH_FAILURE_RESTART_THRESHOLD
+            ):
                 await self._restart_local_server(server)
             return
 
@@ -614,7 +646,11 @@ class WorkerPool:
             server.healthy = False
             server.last_error = f"Invalid health payload: {exc}"
             server.consecutive_health_failures += 1
-            if server.local_server is not None and server.consecutive_health_failures >= 2:
+            if (
+                server.local_server is not None
+                and server.consecutive_health_failures
+                >= WORKER_HEALTH_FAILURE_RESTART_THRESHOLD
+            ):
                 await self._restart_local_server(server)
             return
 
@@ -1055,6 +1091,16 @@ async def submit_router_task(
     request: Request,
     payload: MultipartPayload,
 ) -> RouterTaskRecord:
+    validate_public_http_client_request(
+        public_bind_exposed=bool(
+            getattr(request.app.state, "public_bind_exposed", False)
+        ),
+        allow_public_http_client=bool(
+            getattr(request.app.state, "allow_public_http_client", False)
+        ),
+        backend=payload.get_field_value("backend") or "",
+        server_url=payload.get_field_value("server_url"),
+    )
     worker_pool: WorkerPool = request.app.state.worker_pool
     registry: RouterTaskRegistry = request.app.state.router_task_registry
     attempted_servers: set[str] = set()
@@ -1167,7 +1213,11 @@ async def proxy_router_task_result(
     result_url = f"{task.upstream_base_url}{TASKS_ENDPOINT}/{task.upstream_task_id}/result"
     try:
         upstream_response = await client.send(
-            client.build_request("GET", result_url),
+            client.build_request(
+                "GET",
+                result_url,
+                timeout=build_result_download_timeout(),
+            ),
             stream=True,
         )
     except httpx.HTTPError as exc:
@@ -1218,7 +1268,11 @@ async def build_sync_router_task_result_response(
     result_url = f"{task.upstream_base_url}{TASKS_ENDPOINT}/{task.upstream_task_id}/result"
     try:
         upstream_response = await client.send(
-            client.build_request("GET", result_url),
+            client.build_request(
+                "GET",
+                result_url,
+                timeout=build_result_download_timeout(),
+            ),
             stream=True,
         )
     except httpx.HTTPError as exc:
@@ -1304,6 +1358,17 @@ def create_app(settings: RouterSettings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.router_settings = resolved_settings
+    configure_public_http_client_policy(
+        app,
+        public_bind_exposed=env_flag_enabled(
+            MINERU_ROUTER_PUBLIC_BIND_EXPOSED_ENV,
+            default=False,
+        ),
+        allow_public_http_client=env_flag_enabled(
+            MINERU_ROUTER_ALLOW_PUBLIC_HTTP_CLIENT_ENV,
+            default=False,
+        ),
+    )
     app.add_middleware(GZipMiddleware, minimum_size=1000)
 
     @app.post(path="/tasks", status_code=202)
@@ -1394,6 +1459,14 @@ app = create_app()
 @click.option("--port", default=8002, type=int, help="Server port (default: 8002)")
 @click.option("--reload", is_flag=True, help="Enable auto-reload (development mode)")
 @click.option(
+    "--allow-public-http-client",
+    is_flag=True,
+    help=(
+        "Allow *-http-client backends and server_url even when binding the router "
+        "to 0.0.0.0 or ::."
+    ),
+)
+@click.option(
     "--upstream-url",
     "upstream_urls",
     multiple=True,
@@ -1421,6 +1494,7 @@ def main(
     host: str,
     port: int,
     reload: bool,
+    allow_public_http_client: bool,
     upstream_urls: tuple[str, ...],
     local_gpus: str,
     worker_host: str,
@@ -1435,7 +1509,13 @@ def main(
         task_retention_seconds=get_task_retention_seconds(),
         task_cleanup_interval_seconds=get_task_cleanup_interval_seconds(),
     )
+    public_bind_exposed = is_public_bind_host(host)
     warn_if_router_preload_ignored(settings)
+    configure_public_http_client_policy(
+        app,
+        public_bind_exposed=public_bind_exposed,
+        allow_public_http_client=allow_public_http_client,
+    )
     os.environ["MINERU_ROUTER_UPSTREAM_URLS_JSON"] = json.dumps(list(settings.upstream_urls))
     os.environ["MINERU_ROUTER_LOCAL_GPUS"] = settings.local_gpus
     os.environ["MINERU_ROUTER_WORKER_HOST"] = settings.worker_host
@@ -1443,6 +1523,13 @@ def main(
         "1" if settings.enable_vlm_preload else "0"
     )
     os.environ["MINERU_ROUTER_WORKER_ARGS_JSON"] = json.dumps(list(settings.worker_extra_args))
+    os.environ[MINERU_ROUTER_PUBLIC_BIND_EXPOSED_ENV] = (
+        "1" if public_bind_exposed else "0"
+    )
+    os.environ[MINERU_ROUTER_ALLOW_PUBLIC_HTTP_CLIENT_ENV] = (
+        "1" if allow_public_http_client else "0"
+    )
+    warn_if_public_http_client_policy(host, allow_public_http_client)
 
     access_log = not env_flag_enabled("MINERU_API_DISABLE_ACCESS_LOG")
     print(f"Start MinerU Router Service: http://{host}:{port}")

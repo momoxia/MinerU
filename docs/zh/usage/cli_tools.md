@@ -24,7 +24,7 @@ Options:
   --help                          显示帮助信息
 ```
 > [!TIP]
-> `mineru` 当前支持本地 `PDF`、图片与 `DOCX` 文件或目录输入。
+> `mineru` 当前支持本地 `PDF`、图片与 `DOCX`、`PPTX`、`XLSX` 文件或目录输入。
 
 ```bash
 mineru-api --help
@@ -113,12 +113,12 @@ MinerU命令行工具的某些参数存在相同功能的环境变量配置，�
 - `MINERU_PDF_RENDER_TIMEOUT`：
     * 用于设置将PDF渲染为图片的超时时间（秒）
     * 默认为`300`秒，可通过环境变量设置为其他值以调整渲染图片的超时时间。
-    * 仅在linux和macOS系统中生效。
+    * 在 Linux、macOS 和 Windows 系统中生效。
 
 - `MINERU_PDF_RENDER_THREADS`：
-    * 用于设置将PDF渲染为图片时使用的线程数
-    * 默认为`4`，可通过环境变量设置为其他值以调整渲染图片时的线程数。
-    * 仅在linux和macOS系统中生效。
+    * 用于设置将PDF渲染为图片时使用的渲染 worker 并发数
+    * 默认为`4`，可通过环境变量设置为其他值以调整渲染 worker 并发数。
+    * 在 Linux、macOS 和 Windows 系统中生效。
 
 - `MINERU_PROCESSING_WINDOW_SIZE`：
     * 用于设置单次处理窗口大小，影响大文档处理时的内存占用和吞吐表现

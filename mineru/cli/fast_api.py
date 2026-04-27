@@ -1,3 +1,4 @@
+# Copyright (c) Opendatalab. All rights reserved.
 import asyncio
 import mimetypes
 import multiprocessing
@@ -43,6 +44,12 @@ from mineru.cli.common import (
     read_fn,
     uniquify_task_stems,
 )
+from mineru.cli.public_http_client_policy import (
+    configure_public_http_client_policy,
+    is_public_bind_host,
+    validate_public_http_client_request,
+    warn_if_public_http_client_policy as _warn_if_public_http_client_policy,
+)
 from mineru.cli.output_paths import resolve_parse_dir
 from mineru.cli.api_protocol import (
     API_PROTOCOL_VERSION,
@@ -75,6 +82,7 @@ TASK_COMPLETED = "completed"
 TASK_FAILED = "failed"
 TASK_TERMINAL_STATES = {TASK_COMPLETED, TASK_FAILED}
 SUPPORTED_UPLOAD_SUFFIXES = pdf_suffixes + image_suffixes + office_suffixes
+RESULT_IMAGE_SUFFIXES = set(image_suffixes) | {"svg"}
 DEFAULT_TASK_RETENTION_SECONDS = 24 * 60 * 60
 DEFAULT_TASK_CLEANUP_INTERVAL_SECONDS = 5 * 60
 DEFAULT_OUTPUT_ROOT = "./output"
@@ -83,6 +91,8 @@ FILE_PARSE_TASK_ID_HEADER = "X-MinerU-Task-Id"
 FILE_PARSE_TASK_STATUS_HEADER = "X-MinerU-Task-Status"
 FILE_PARSE_TASK_STATUS_URL_HEADER = "X-MinerU-Task-Status-Url"
 FILE_PARSE_TASK_RESULT_URL_HEADER = "X-MinerU-Task-Result-Url"
+MINERU_API_PUBLIC_BIND_EXPOSED_ENV = "MINERU_API_PUBLIC_BIND_EXPOSED"
+MINERU_API_ALLOW_PUBLIC_HTTP_CLIENT_ENV = "MINERU_API_ALLOW_PUBLIC_HTTP_CLIENT"
 SWAGGER_UI_FILE_ARRAY_SCHEMA_EXTRA = {
     # Swagger UI 5 currently fails to render a usable multi-file picker when
     # FastAPI emits OpenAPI 3.1 byte arrays with contentMediaType.
@@ -250,6 +260,14 @@ def create_app():
         logger.info(f"Request concurrency limited to {max_concurrent_requests}")
 
     app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.state.public_bind_exposed = env_flag_enabled(
+        MINERU_API_PUBLIC_BIND_EXPOSED_ENV,
+        default=False,
+    )
+    app.state.allow_public_http_client = env_flag_enabled(
+        MINERU_API_ALLOW_PUBLIC_HTTP_CLIENT_ENV,
+        default=False,
+    )
     default_service_config, default_model_config = split_service_and_model_config(
         {
             "enable_vlm_preload": env_flag_enabled(
@@ -346,6 +364,14 @@ def get_output_root() -> Path:
     return root.resolve()
 
 
+def warn_if_public_http_client_policy(host: str, allow_public_http_client: bool) -> None:
+    _warn_if_public_http_client_policy(
+        service_name="API",
+        host=host,
+        allow_public_http_client=allow_public_http_client,
+    )
+
+
 def validate_parse_method(parse_method: str) -> str:
     if parse_method not in ALLOWED_PARSE_METHODS:
         raise HTTPException(
@@ -399,7 +425,7 @@ def get_images_dir_image_paths(images_dir: str) -> list[str]:
     return sorted(
         str(path)
         for path in Path(images_dir).iterdir()
-        if path.is_file() and path.suffix.lstrip(".").lower() in image_suffixes
+        if path.is_file() and path.suffix.lstrip(".").lower() in RESULT_IMAGE_SUFFIXES
     )
 
 
@@ -615,7 +641,17 @@ def create_result_zip(
     return zip_path
 
 
-def build_result_response(
+def _cleanup_generated_zip_task(task: asyncio.Task[str]) -> None:
+    try:
+        generated_zip_path = task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        return
+    cleanup_file(generated_zip_path)
+
+
+async def build_result_response(
     background_tasks: BackgroundTasks,
     status_code: int,
     output_dir: str,
@@ -632,18 +668,26 @@ def build_result_response(
     zip_filename: str = "results.zip",
 ) -> Response:
     if response_format_zip:
-        zip_path = create_result_zip(
-            output_dir=output_dir,
-            pdf_file_names=pdf_file_names,
-            backend=backend,
-            parse_method=parse_method,
-            return_md=return_md,
-            return_middle_json=return_middle_json,
-            return_model_output=return_model_output,
-            return_content_list=return_content_list,
-            return_images=return_images,
-            return_original_file=return_original_file,
+        zip_task = asyncio.create_task(
+            asyncio.to_thread(
+                create_result_zip,
+                output_dir=output_dir,
+                pdf_file_names=pdf_file_names,
+                backend=backend,
+                parse_method=parse_method,
+                return_md=return_md,
+                return_middle_json=return_middle_json,
+                return_model_output=return_model_output,
+                return_content_list=return_content_list,
+                return_images=return_images,
+                return_original_file=return_original_file,
+            )
         )
+        try:
+            zip_path = await asyncio.shield(zip_task)
+        except asyncio.CancelledError:
+            zip_task.add_done_callback(_cleanup_generated_zip_task)
+            raise
         background_tasks.add_task(cleanup_file, zip_path)
         return FileResponse(
             path=zip_path,
@@ -652,7 +696,8 @@ def build_result_response(
             status_code=status_code,
         )
 
-    result_dict = build_result_dict(
+    result_dict = await asyncio.to_thread(
+        build_result_dict,
         output_dir=output_dir,
         pdf_file_names=pdf_file_names,
         backend=backend,
@@ -683,14 +728,14 @@ def build_task_submission_response(
     return JSONResponse(status_code=202, content=payload)
 
 
-def build_sync_file_parse_response(
+async def build_sync_file_parse_response(
     background_tasks: BackgroundTasks,
     task: AsyncParseTask,
     request: Request,
 ) -> Response:
     task_payload = task.to_status_payload(request)
     if task.response_format_zip:
-        response = build_result_response(
+        response = await build_result_response(
             background_tasks=background_tasks,
             status_code=200,
             output_dir=task.output_dir,
@@ -712,7 +757,8 @@ def build_sync_file_parse_response(
         response.headers[FILE_PARSE_TASK_RESULT_URL_HEADER] = task_payload["result_url"]
         return response
 
-    result_dict = build_result_dict(
+    result_dict = await asyncio.to_thread(
+        build_result_dict,
         output_dir=task.output_dir,
         pdf_file_names=task.file_names,
         backend=task.backend,
@@ -735,10 +781,11 @@ def build_sync_file_parse_response(
 
 
 async def parse_request_form(
+    request: Request,
     files: Annotated[
         list[UploadFile],
         File(
-            description="Upload pdf or image files for parsing",
+            description="Upload PDF, image, DOCX, PPTX, or XLSX files for parsing",
             json_schema_extra=SWAGGER_UI_FILE_ARRAY_SCHEMA_EXTRA,
         ),
     ],
@@ -843,6 +890,16 @@ async def parse_request_form(
         Form(description="The ending page for PDF parsing, beginning from 0"),
     ] = 99999,
 ) -> ParseRequestOptions:
+    validate_public_http_client_request(
+        public_bind_exposed=bool(
+            getattr(request.app.state, "public_bind_exposed", False)
+        ),
+        allow_public_http_client=bool(
+            getattr(request.app.state, "allow_public_http_client", False)
+        ),
+        backend=backend,
+        server_url=server_url,
+    )
     effective_return_original_file = return_original_file and response_format_zip
     return ParseRequestOptions(
         files=files,
@@ -1376,7 +1433,7 @@ async def parse_pdf(
             },
         )
 
-    return build_sync_file_parse_response(
+    return await build_sync_file_parse_response(
         background_tasks=background_tasks,
         task=task,
         request=http_request,
@@ -1441,7 +1498,7 @@ async def get_async_task_result(
             },
         )
 
-    return build_result_response(
+    return await build_result_response(
         background_tasks=background_tasks,
         status_code=200,
         output_dir=task.output_dir,
@@ -1510,23 +1567,50 @@ async def health_check():
 @click.option("--port", default=8000, type=int, help="Server port (default: 8000)")
 @click.option("--reload", is_flag=True, help="Enable auto-reload (development mode)")
 @click.option(
+    "--allow-public-http-client",
+    is_flag=True,
+    help=(
+        "Allow *-http-client backends and server_url even when binding the API to "
+        "0.0.0.0 or ::."
+    ),
+)
+@click.option(
     "--enable-vlm-preload",
     "enable_vlm_preload",
     type=bool,
     default=False,
     help="Preload the local VLM model during mineru-api startup.",
 )
-def main(ctx, host, port, reload, enable_vlm_preload, **kwargs):
+def main(
+    ctx,
+    host,
+    port,
+    reload,
+    allow_public_http_client,
+    enable_vlm_preload,
+    **kwargs,
+):
     del kwargs
     raw_config = arg_parse(ctx)
     raw_config["enable_vlm_preload"] = enable_vlm_preload
     service_config, model_config = split_service_and_model_config(raw_config)
+    public_bind_exposed = is_public_bind_host(host)
 
     app.state.service_config = service_config
     app.state.config = model_config
+    configure_public_http_client_policy(
+        app,
+        public_bind_exposed=public_bind_exposed,
+        allow_public_http_client=allow_public_http_client,
+    )
     os.environ["MINERU_API_ENABLE_VLM_PRELOAD"] = (
         "1" if service_config["enable_vlm_preload"] else "0"
     )
+    os.environ[MINERU_API_PUBLIC_BIND_EXPOSED_ENV] = "1" if public_bind_exposed else "0"
+    os.environ[MINERU_API_ALLOW_PUBLIC_HTTP_CLIENT_ENV] = (
+        "1" if allow_public_http_client else "0"
+    )
+    warn_if_public_http_client_policy(host, allow_public_http_client)
     access_log = not env_flag_enabled("MINERU_API_DISABLE_ACCESS_LOG")
 
     print(f"Start MinerU FastAPI Service: http://{host}:{port}")

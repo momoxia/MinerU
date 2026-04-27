@@ -1,11 +1,12 @@
+# Copyright (c) Opendatalab. All rights reserved.
+import posixpath
 import re
-import zipfile
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Optional, Union, Any, Final, Iterator
+from zipfile import ZIP_DEFLATED, ZipFile
 
-import pandas as pd
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 from loguru import logger
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -20,9 +21,13 @@ from mammoth.docx import body_xml
 
 from mineru.model.docx.tools.office_xml import read_str
 from mineru.model.docx.tools.math.omml import oMath2Latex
-from mineru.utils.check_sys_env import is_windows_environment
 from mineru.utils.docx_formatting import Formatting, Script
 from mineru.utils.enum_class import BlockType, ContentType
+from mineru.backend.utils.office_image import (
+    is_vector_image,
+    serialize_vector_image_with_placeholder,
+)
+from mineru.backend.utils.office_chart import extract_chart_html_from_ooxml
 from mineru.utils.pdf_reader import image_to_b64str
 
 class DocxConverter:
@@ -69,12 +74,10 @@ class DocxConverter:
         self.xml_namespaces = {
             "w": "http://schemas.microsoft.com/office/word/2003/wordml"
         }
-        self.blip_xpath_expr = etree.XPath(
-            ".//a:blip", namespaces=DocxConverter._BLIP_NAMESPACES
+        self.picture_xpath_expr = etree.XPath(
+            ".//a:blip | .//v:imagedata", namespaces=DocxConverter._BLIP_NAMESPACES
         )
 
-        # 存放文档字节数据，用于需要重读 ZIP 的辅助方法
-        self._file_bytes: bytes = b''
         self.docx_obj = None
         self.pages = []
         self.cur_page = []
@@ -90,9 +93,13 @@ class DocxConverter:
         self.pre_index_ilevel: int = -1  # 上一个目录项的缩进等级
         self.heading_list_numids: set = set()  # 用作章节标题的列表numId集合
         self.equation_bookends: str = "<eq>{EQ}</eq>"  # 公式标记格式
-        self.chart_list = []  # 图表列表
         self.processed_textbox_elements: list = []
         self.toc_anchor_set: set[str] = set()  # TOC 超链接目标锚点集合
+        self._numbering_root: Optional[BaseOxmlElement] = None
+        self._numbering_root_loaded: bool = False
+        self._numbering_level_cache: dict[
+            tuple[int, int], Optional[BaseOxmlElement]
+        ] = {}
 
     @staticmethod
     def _escape_hyperlink_text(text: str) -> str:
@@ -110,113 +117,6 @@ class DocxConverter:
         # 转义方括号
         text = text.replace("[", "\\[").replace("]", "\\]")
         return text
-
-    @staticmethod
-    def _minify_html(html: str) -> str:
-        """
-        移除HTML中的格式化空白（换行、缩进等）。
-
-        Args:
-            html: 要处理的HTML字符串
-
-        Returns:
-            str: 去除格式化后的HTML
-        """
-        if not html:
-            return html
-        # 移除标签之间的换行符和制表符
-        html = re.sub(r'>\s+<', '><', html)
-        # 移除行首尾无关的空白
-        html = re.sub(r'\n\s*', '', html)
-        return html
-
-    @staticmethod
-    def _load_placeholder_font(font_size: int) -> ImageFont.ImageFont:
-        """
-        加载占位图提示文案字体，优先使用可缩放字体，失败时回退到默认字体。
-
-        Args:
-            font_size: 期望字号
-
-        Returns:
-            ImageFont.ImageFont: 可用于绘制文本的字体对象
-        """
-        for font_name in (
-            "DejaVuSans.ttf",
-            "Arial.ttf",
-            "LiberationSans-Regular.ttf",
-        ):
-            try:
-                return ImageFont.truetype(font_name, font_size)
-            except OSError:
-                continue
-        return ImageFont.load_default()
-
-    def _create_text_placeholder(
-        self, size: tuple[int, int], lines: list[str]
-    ) -> Image.Image:
-        """
-        生成带提示文案的浅灰色占位图。
-
-        Args:
-            size: 占位图尺寸
-            lines: 需要绘制的多行提示文本
-
-        Returns:
-            Image.Image: 生成后的占位图
-        """
-        width = max(int(size[0]), 1)
-        height = max(int(size[1]), 1)
-        placeholder = Image.new("RGB", (width, height), (240, 240, 240))
-        draw = ImageDraw.Draw(placeholder)
-
-        border_width = max(1, min(width, height) // 80)
-        draw.rectangle(
-            (0, 0, width - 1, height - 1),
-            outline=(190, 190, 190),
-            width=border_width,
-        )
-
-        max_text_width = max(width - 16, 1)
-        max_text_height = max(height - 16, 1)
-        fallback_text = "WMF/EMF"
-        text = "\n".join(line for line in lines if line)
-        if not text:
-            text = fallback_text
-
-        font = None
-        spacing = 4
-        bbox = None
-        for font_size in range(max(min(width, height) // 7, 10), 7, -1):
-            font = self._load_placeholder_font(font_size)
-            spacing = max(2, font_size // 4)
-            bbox = draw.multiline_textbbox(
-                (0, 0), text, font=font, spacing=spacing, align="center"
-            )
-            text_width = bbox[2] - bbox[0]
-            text_height = bbox[3] - bbox[1]
-            if text_width <= max_text_width and text_height <= max_text_height:
-                break
-        else:
-            text = fallback_text
-            font = self._load_placeholder_font(max(min(width, height) // 5, 10))
-            spacing = 2
-            bbox = draw.multiline_textbbox(
-                (0, 0), text, font=font, spacing=spacing, align="center"
-            )
-
-        text_width = bbox[2] - bbox[0]
-        text_height = bbox[3] - bbox[1]
-        origin = ((width - text_width) / 2, (height - text_height) / 2)
-        draw.multiline_text(
-            origin,
-            text,
-            fill=(90, 90, 90),
-            font=font,
-            spacing=spacing,
-            align="center",
-        )
-        return placeholder
 
     @staticmethod
     def _escape_hyperlink_url(url: str) -> str:
@@ -535,6 +435,125 @@ class DocxConverter:
 
         return "".join(result_parts)
 
+    @staticmethod
+    def _resolve_internal_relationship_target(
+        rels_path: str, target: Optional[str]
+    ) -> Optional[str]:
+        """Resolve an OOXML relationship target to a package member path."""
+        if not target:
+            return None
+
+        rels_posix = PurePosixPath(rels_path)
+        if rels_posix.parent.name != "_rels":
+            return None
+
+        base_dir = rels_posix.parent.parent.as_posix()
+        if target.startswith("/"):
+            resolved = posixpath.normpath(target.lstrip("/"))
+        else:
+            resolved = posixpath.normpath(posixpath.join(base_dir, target))
+
+        if resolved in {"", "."} or resolved.startswith("../"):
+            return None
+        return resolved
+
+    def _sanitize_missing_internal_relationships(self, file_bytes: bytes) -> bytes:
+        """Drop broken internal OOXML relationships so python-docx can best-effort load."""
+        try:
+            with ZipFile(BytesIO(file_bytes)) as source:
+                package_members = set(source.namelist())
+                rewritten_rels: dict[str, bytes] = {}
+
+                for info in source.infolist():
+                    if not info.filename.endswith(".rels"):
+                        continue
+
+                    try:
+                        root = etree.fromstring(source.read(info.filename))
+                    except Exception:
+                        continue
+
+                    removed_count = 0
+                    for relationship in list(root):
+                        if etree.QName(relationship).localname != "Relationship":
+                            continue
+                        if relationship.get("TargetMode") == "External":
+                            continue
+
+                        resolved_target = self._resolve_internal_relationship_target(
+                            info.filename, relationship.get("Target")
+                        )
+                        if (
+                            resolved_target is not None
+                            and resolved_target in package_members
+                        ):
+                            continue
+
+                        root.remove(relationship)
+                        removed_count += 1
+
+                    if removed_count == 0:
+                        continue
+
+                    logger.debug(
+                        "Removed {} broken internal DOCX relationships from {}",
+                        removed_count,
+                        info.filename,
+                    )
+                    rewritten_rels[info.filename] = etree.tostring(
+                        root,
+                        xml_declaration=True,
+                        encoding="UTF-8",
+                        standalone="yes",
+                    )
+
+                if not rewritten_rels:
+                    return file_bytes
+
+            output = BytesIO()
+            with ZipFile(BytesIO(file_bytes)) as source, ZipFile(output, "w", ZIP_DEFLATED) as target:
+                for info in source.infolist():
+                    data = rewritten_rels.get(info.filename, source.read(info.filename))
+                    target.writestr(info, data)
+            return output.getvalue()
+        except Exception:
+            return file_bytes
+
+    def _start_new_page(self) -> None:
+        self.cur_page = []
+        self.pages.append(self.cur_page)
+
+    def _is_layout_only_section_break(self, element: BaseOxmlElement) -> bool:
+        w_ns = DocxConverter._BLIP_NAMESPACES["w"]
+        p_pr = element.find(f"{{{w_ns}}}pPr")
+        sect_pr = p_pr.find(f"{{{w_ns}}}sectPr") if p_pr is not None else None
+        if sect_pr is None:
+            return False
+
+        paragraph = Paragraph(element, self.docx_obj)
+        if self._get_paragraph_text(paragraph).strip():
+            return False
+
+        if self.picture_xpath_expr(element):
+            return False
+
+        sect_type = sect_pr.find(f"{{{w_ns}}}type")
+        sect_val = (
+            sect_type.get(f"{{{w_ns}}}val", "continuous")
+            if sect_type is not None else "continuous"
+        )
+        if sect_val != "continuous":
+            return False
+
+        pg_mar = sect_pr.find(f"{{{w_ns}}}pgMar")
+        if pg_mar is None:
+            return False
+
+        for attr in ("header", "footer", "top", "bottom", "left", "right"):
+            if pg_mar.get(f"{{{w_ns}}}{attr}", "0") != "0":
+                return False
+        return True
+
     def convert(
         self,
         file_stream: BinaryIO,
@@ -549,14 +568,13 @@ class DocxConverter:
         self.index_block_stack = []
         self.pre_index_ilevel = -1
         self.heading_list_numids = set()
-        self.chart_list = []
         self.processed_textbox_elements = []
         self.toc_anchor_set = set()
-
+        self._numbering_root = None
+        self._numbering_root_loaded = False
+        self._numbering_level_cache = {}
         # 读取文件字节，以便 mammoth 和 python-docx 各自使用独立读取流
-        file_bytes = file_stream.read()
-        # 保存一份字节副本用于后续需要重新打开 ZIP 的方法
-        self._file_bytes = file_bytes
+        file_bytes = self._sanitize_missing_internal_relationships(file_stream.read())
         # 使用完整文档 mammoth 转换预解析所有表格，获得完整上下文（编号/图片/样式等）
         self._mammoth_tables_html = self._preparse_tables_with_mammoth(file_bytes)
         self._mammoth_table_idx = 0
@@ -567,7 +585,6 @@ class DocxConverter:
         self.pages.append(self.cur_page)
         self._walk_linear(self.docx_obj.element.body)
         self._add_header_footer(self.docx_obj)
-        self._add_chart_table()
 
     def _collect_toc_anchor_set(self) -> set[str]:
         """Collect TOC hyperlink anchors from the entire document body."""
@@ -591,7 +608,7 @@ class DocxConverter:
             # 获取元素的标签名（去除命名空间前缀）
             tag_name = etree.QName(element).localname
             # 检查是否存在内联图像（blip元素）
-            drawing_blip = self.blip_xpath_expr(element)
+            picture_refs = self.picture_xpath_expr(element)
 
             # 查找所有绘图元素（用于处理DrawingML）
             drawingml_els = element.findall(
@@ -667,7 +684,7 @@ class DocxConverter:
                     # 如果表格解析失败，记录调试信息
                     logger.debug("could not parse a table, broken docx table")
             # 检查图片元素
-            elif drawing_blip:
+            elif picture_refs:
                 # 判断图片是否为锚定（浮动）图片
                 is_anchored = bool(
                     element.findall(
@@ -678,10 +695,10 @@ class DocxConverter:
                 # 锚定图片在段落中浮动定位，段落文本应出现在图片之前
                 if is_anchored and tag_name == "p":
                     self._handle_text_elements(element)
-                    self._handle_pictures(drawing_blip)
+                    self._handle_pictures(picture_refs)
                 else:
                     # 处理图片元素
-                    self._handle_pictures(drawing_blip)
+                    self._handle_pictures(picture_refs)
                     # 如果是段落元素，同时处理其中的文本内容（如描述性文字）
                     if tag_name == "p":
                         self._handle_text_elements(element)
@@ -1024,11 +1041,13 @@ class DocxConverter:
 
         """
         is_section_end = False
-        if element.find(".//w:sectPr", namespaces=DocxConverter._BLIP_NAMESPACES) is not None:
+        has_section_break = (
+            element.find(".//w:sectPr", namespaces=DocxConverter._BLIP_NAMESPACES) is not None
+        )
+        if has_section_break and not self._is_layout_only_section_break(element):
             # 如果没有text内容
             if element.text == "":
-                self.cur_page = []
-                self.pages.append(self.cur_page)
+                self._start_new_page()
             else:
                 # 标记本节结束，处理完文本之后再分节
                 is_section_end = True
@@ -1048,6 +1067,7 @@ class DocxConverter:
         # "List Bullet", "List Number", "List Paragraph"
         # 识别列表是否为编号列表
         p_style_id, p_level = self._get_label_and_level(paragraph)
+        p_style_id = p_style_id or "Normal"
         numid, ilevel = self._get_numId_and_ilvl(paragraph)
 
         if numid == 0:
@@ -1217,19 +1237,28 @@ class DocxConverter:
                 self.cur_page.append(text_block)
 
         if is_section_end:
-            self.cur_page = []
-            self.pages.append(self.cur_page)
+            self._start_new_page()
 
-    def _handle_pictures(self, drawing_blip: Any):
+    def _handle_pictures(self, picture_refs: Any):
         """
         处理图片。
 
         Args:
-            drawing_blip: 绘图 blip 对象
+            picture_refs: 图片引用元素列表
 
         Returns:
 
         """
+
+        def get_docx_image_rel_id(image: Any) -> Optional[str]:
+            rel_id = image.get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+            )
+            if not rel_id:
+                rel_id = image.get(
+                    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                )
+            return rel_id
 
         def get_docx_image(image: Any) -> Optional[bytes]:
             """
@@ -1243,51 +1272,29 @@ class DocxConverter:
                 Optional[bytes]: 图像数据
             """
             image_data: Optional[bytes] = None
-            rId = image.get(
-                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
-            )
+            rId = get_docx_image_rel_id(image)
             if rId in self.docx_obj.part.rels:
                 # 使用关系 ID 访问图像部分
                 image_part = self.docx_obj.part.rels[rId].target_part
                 image_data = image_part.blob  # 获取二进制图像数据
             return image_data
 
-        # 遍历所有 blip 元素，支持 group images（多个 blip）
-        for image in drawing_blip:
+        seen_rel_ids: set[str] = set()
+        # 遍历所有图片引用元素，支持 DrawingML blip 和 VML imagedata。
+        for image in picture_refs:
+            rel_id = get_docx_image_rel_id(image)
+            if rel_id and rel_id in seen_rel_ids:
+                continue
+            if rel_id:
+                seen_rel_ids.add(rel_id)
             image_data: Optional[bytes] = get_docx_image(image)
             if image_data is None:
                 logger.warning("Warning: image cannot be found")
             else:
                 image_bytes = BytesIO(image_data)
                 pil_image = Image.open(image_bytes)
-                if pil_image.format in ("WMF", "EMF"):
-                    if is_windows_environment():
-                        # 在 Windows 上，Pillow 依赖底层的 Image.core.drawwmf 渲染
-                        # 有时需要显式调用 .load() 确保矢量图被光栅化到内存中
-                        try:
-                            pil_image.load()
-                            img_base64 = image_to_b64str(pil_image, image_format="PNG")
-                        except OSError as e:
-                            logger.warning(f"Failed to render {pil_image.format} image: {e}, size: {pil_image.size}. Using placeholder instead.")
-                            placeholder = self._create_text_placeholder(
-                                pil_image.size,
-                                [
-                                    f"{pil_image.format} placeholder",
-                                    "Windows rendering failed",
-                                ],
-                            )
-                            img_base64 = image_to_b64str(placeholder, image_format="JPEG")
-                    else:
-                        logger.warning(f"Skipping {pil_image.format} image on non-Windows environment, size: {pil_image.size}")
-                        placeholder = self._create_text_placeholder(
-                            pil_image.size,
-                            [
-                                f"{pil_image.format} placeholder",
-                                "Use Windows to parse",
-                                "the original image",
-                            ],
-                        )
-                        img_base64 = image_to_b64str(placeholder, image_format="JPEG")
+                if is_vector_image(pil_image):
+                    img_base64 = serialize_vector_image_with_placeholder(pil_image)
                 else:
                     # 处理常规图片
                     if pil_image.mode != "RGB":
@@ -1643,7 +1650,11 @@ class DocxConverter:
                     only_texts.append(subt.text)
                     texts_and_equations.append(subt.text)
             elif "oMath" in subt.tag and "oMathPara" not in subt.tag:
-                latex_equation = str(oMath2Latex(subt)).strip()
+                try:
+                    latex_equation = str(oMath2Latex(subt)).strip()
+                except Exception as e:
+                    logger.debug(f"Failed to convert OMML equation to LaTeX: {e}")
+                    continue
                 if len(latex_equation) > 0:
                     only_equations.append(
                         self.equation_bookends.format(EQ=latex_equation)
@@ -1697,30 +1708,88 @@ class DocxConverter:
 
         label = paragraph.style.style_id
         name = paragraph.style.name
-        base_style_label = None
-        base_style_name = None
-        if base_style := getattr(paragraph.style, "base_style", None):
-            base_style_label = base_style.style_id
-            base_style_name = base_style.name
 
         if label is None:
             return "Normal", None
 
-        if ":" in label:
-            parts = label.split(":")
-            if len(parts) == 2:
-                return parts[0], self._str_to_int(parts[1], None)
+        for style in self._iter_style_chain(paragraph.style):
+            style_label = getattr(style, "style_id", None)
+            style_name = getattr(style, "name", None)
 
-        if "heading" in label.lower():
-            return self._get_heading_and_level(label)
-        if "heading" in name.lower():
-            return self._get_heading_and_level(name)
-        if base_style_label and "heading" in base_style_label.lower():
-            return self._get_heading_and_level(base_style_label)
-        if base_style_name and "heading" in base_style_name.lower():
-            return self._get_heading_and_level(base_style_name)
+            if style_label and ":" in style_label:
+                parts = style_label.split(":")
+                if len(parts) == 2:
+                    return parts[0], self._str_to_int(parts[1], None)
 
-        return name, None
+            for candidate in (style_label, style_name):
+                if candidate and "heading" in candidate.lower():
+                    return self._get_heading_and_level(candidate)
+
+        outline_level = self._get_effective_outline_level(paragraph)
+        if outline_level is not None:
+            return "Heading", outline_level + 1
+
+        return name or label or "Normal", None
+
+    def _iter_style_chain(self, style: Any) -> Iterator[Any]:
+        """Yield a style and its base-style chain once each."""
+        seen: set[int] = set()
+        current = style
+        while current is not None:
+            current_id = id(current)
+            if current_id in seen:
+                break
+            seen.add(current_id)
+            yield current
+            current = getattr(current, "base_style", None)
+
+    def _get_paragraph_property_child(
+        self, xml_element: Optional[BaseOxmlElement], child_tag: str
+    ) -> Optional[BaseOxmlElement]:
+        """Read a direct child from w:pPr without matching nested descendants."""
+        if xml_element is None:
+            return None
+
+        namespaces = getattr(xml_element, "nsmap", None) or DocxConverter._BLIP_NAMESPACES
+        pPr = xml_element.find("w:pPr", namespaces=namespaces)
+        if pPr is None:
+            return None
+        return pPr.find(child_tag, namespaces=namespaces)
+
+    def _get_effective_numPr(
+        self, paragraph: Paragraph
+    ) -> Optional[BaseOxmlElement]:
+        """Resolve paragraph numbering from direct properties, then style inheritance."""
+        numPr = self._get_paragraph_property_child(paragraph._element, "w:numPr")
+        if numPr is not None:
+            return numPr
+
+        for style in self._iter_style_chain(getattr(paragraph, "style", None)):
+            style_element = getattr(style, "element", None)
+            numPr = self._get_paragraph_property_child(style_element, "w:numPr")
+            if numPr is not None:
+                return numPr
+
+        return None
+
+    def _get_effective_outline_level(self, paragraph: Paragraph) -> Optional[int]:
+        """Resolve outline level from paragraph properties or inherited styles."""
+        outline_lvl = self._get_paragraph_property_child(
+            paragraph._element, "w:outlineLvl"
+        )
+        if outline_lvl is None:
+            for style in self._iter_style_chain(getattr(paragraph, "style", None)):
+                style_element = getattr(style, "element", None)
+                outline_lvl = self._get_paragraph_property_child(
+                    style_element, "w:outlineLvl"
+                )
+                if outline_lvl is not None:
+                    break
+
+        if outline_lvl is None:
+            return None
+
+        return self._str_to_int(outline_lvl.get(self.XML_KEY), None)
 
     def _get_numId_and_ilvl(
         self, paragraph: Paragraph
@@ -1734,21 +1803,76 @@ class DocxConverter:
         Returns:
             tuple[Optional[int], Optional[int]]: (numId, ilvl) 元组
         """
-        # 访问段落的XML元素
-        numPr = paragraph._element.find(
-            ".//w:numPr", namespaces=paragraph._element.nsmap
-        )
+        numPr = self._get_effective_numPr(paragraph)
 
         if numPr is not None:
             # 获取 numId 元素并提取值
-            numId_elem = numPr.find("w:numId", namespaces=paragraph._element.nsmap)
-            ilvl_elem = numPr.find("w:ilvl", namespaces=paragraph._element.nsmap)
+            namespaces = getattr(numPr, "nsmap", None) or DocxConverter._BLIP_NAMESPACES
+            numId_elem = numPr.find("w:numId", namespaces=namespaces)
+            ilvl_elem = numPr.find("w:ilvl", namespaces=namespaces)
             numId = numId_elem.get(self.XML_KEY) if numId_elem is not None else None
             ilvl = ilvl_elem.get(self.XML_KEY) if ilvl_elem is not None else None
 
             return self._str_to_int(numId, None), self._str_to_int(ilvl, None)
 
         return None, None  # 如果段落不是列表的一部分
+
+    def _get_numbering_root(self) -> Optional[BaseOxmlElement]:
+        """Load and cache word/numbering.xml once per conversion."""
+        if self._numbering_root_loaded:
+            return self._numbering_root
+
+        self._numbering_root_loaded = True
+
+        if not hasattr(self.docx_obj, "part") or not hasattr(self.docx_obj.part, "package"):
+            return None
+
+        for part in self.docx_obj.part.package.parts:
+            if "numbering" in part.partname:
+                self._numbering_root = part.element
+                break
+
+        return self._numbering_root
+
+    def _get_numbering_level_definition(
+        self, numId: int, ilvl: int
+    ) -> Optional[BaseOxmlElement]:
+        """Resolve and cache the numbering level definition for a numId/ilvl pair."""
+        cache_key = (numId, ilvl)
+        if cache_key in self._numbering_level_cache:
+            return self._numbering_level_cache[cache_key]
+
+        numbering_root = self._get_numbering_root()
+        namespaces = {
+            "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        }
+        lvl_element: Optional[BaseOxmlElement] = None
+
+        if numbering_root is not None:
+            num_xpath = f".//w:num[@w:numId='{numId}']"
+            num_element = numbering_root.find(num_xpath, namespaces=namespaces)
+
+            if num_element is not None:
+                abstract_num_id_elem = num_element.find(
+                    ".//w:abstractNumId", namespaces=namespaces
+                )
+                if abstract_num_id_elem is not None:
+                    abstract_num_id = abstract_num_id_elem.get(self.XML_KEY)
+                    if abstract_num_id is not None:
+                        abstract_num_xpath = (
+                            f".//w:abstractNum[@w:abstractNumId='{abstract_num_id}']"
+                        )
+                        abstract_num_element = numbering_root.find(
+                            abstract_num_xpath, namespaces=namespaces
+                        )
+                        if abstract_num_element is not None:
+                            lvl_xpath = f".//w:lvl[@w:ilvl='{ilvl}']"
+                            lvl_element = abstract_num_element.find(
+                                lvl_xpath, namespaces=namespaces
+                            )
+
+        self._numbering_level_cache[cache_key] = lvl_element
+        return lvl_element
 
     def _is_numbered_list(self, numId: int, ilvl: int) -> bool:
         """
@@ -1762,65 +1886,12 @@ class DocxConverter:
             bool: 如果是编号列表返回 True，否则返回 False
         """
         try:
-            # 访问文档的编号部分
-            if not hasattr(self.docx_obj, "part") or not hasattr(
-                self.docx_obj.part, "package"
-            ):
+            lvl_element = self._get_numbering_level_definition(numId, ilvl)
+            if lvl_element is None:
                 return False
-
-            numbering_part = None
-            # 查找编号部分
-            for part in self.docx_obj.part.package.parts:
-                if "numbering" in part.partname:
-                    numbering_part = part
-                    break
-
-            if numbering_part is None:
-                return False
-
-            # 解析编号 XML
-            numbering_root = numbering_part.element
             namespaces = {
                 "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             }
-
-            # 查找具有给定 numId 的编号定义
-            num_xpath = f".//w:num[@w:numId='{numId}']"
-            num_element = numbering_root.find(num_xpath, namespaces=namespaces)
-
-            if num_element is None:
-                return False
-
-            # 从 num 元素获取 abstractNumId
-            abstract_num_id_elem = num_element.find(
-                ".//w:abstractNumId", namespaces=namespaces
-            )
-            if abstract_num_id_elem is None:
-                return False
-
-            abstract_num_id = abstract_num_id_elem.get(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
-            )
-            if abstract_num_id is None:
-                return False
-
-            # 查找抽象编号定义
-            abstract_num_xpath = (
-                f".//w:abstractNum[@w:abstractNumId='{abstract_num_id}']"
-            )
-            abstract_num_element = numbering_root.find(
-                abstract_num_xpath, namespaces=namespaces
-            )
-
-            if abstract_num_element is None:
-                return False
-
-            # 查找给定 ilvl 的层级定义
-            lvl_xpath = f".//w:lvl[@w:ilvl='{ilvl}']"
-            lvl_element = abstract_num_element.find(lvl_xpath, namespaces=namespaces)
-
-            if lvl_element is None:
-                return False
 
             # 获取 numFmt 元素
             num_fmt_element = lvl_element.find(".//w:numFmt", namespaces=namespaces)
@@ -2616,57 +2687,65 @@ class DocxConverter:
         Returns:
 
         """
+        chart_rel_types = {
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/chart",
+        }
+        package_rel_types = {
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/package",
+        }
+        rel_id_attr = (
+            "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+        )
         for element in elements:
             chart = element.find(
                 ".//c:chart", namespaces=DocxConverter._BLIP_NAMESPACES
             )
-            if chart is not None:
-                # 如果找到 chart 元素，构造空的图表块，后续回填 html。
-                chart_block = {
-                    "type": BlockType.CHART,
-                    "content": "",
-                }
-                self.cur_page.append(chart_block)
-                self.chart_list.append(chart_block)
+            if chart is None:
+                continue
 
-    def _add_chart_table(self):
-        idx_xlsx_map = {}
-        rel_pattern = re.compile(r"word/charts/_rels/chart(\d+)\.xml\.rels$")
+            chart_block = {
+                "type": BlockType.CHART,
+                "content": "",
+            }
+            self.cur_page.append(chart_block)
 
-        # 定义命名空间
-        namespaces = {
-            "r": "http://schemas.openxmlformats.org/package/2006/relationships"
-        }
+            rel_id = chart.get(rel_id_attr)
+            if not rel_id:
+                continue
 
-        # first pass: read relationships from rewindable byte buffer
-        with zipfile.ZipFile(BytesIO(self._file_bytes), "r") as zf:
-            for name in zf.namelist():
-                match = rel_pattern.match(name)
-                if match:
-                    # 读取 .rels 文件内容
-                    rels_content = zf.read(name)
-                    # 解析 XML
-                    rels_root = etree.fromstring(rels_content)
+            try:
+                chart_rel = self.docx_obj.part.rels[rel_id]
+            except KeyError:
+                continue
 
-                    # 查找所有 Relationship 元素
-                    for rel in rels_root.findall(
-                        ".//r:Relationship", namespaces=namespaces
-                    ):
-                        target = rel.get("Target")
-                        if target and target.endswith(".xlsx"):
-                            path = Path(target)
-                            idx_xlsx_map[path.name] = int(match.group(1))
+            if chart_rel.reltype not in chart_rel_types:
+                continue
 
-        # second pass: again open buffer rather than original stream
-        with zipfile.ZipFile(BytesIO(self._file_bytes), "r") as zf:
-            for name in zf.namelist():
-                if name.startswith("word/embeddings/"):
-                    for path_name, chart_idx in idx_xlsx_map.items():
-                        if name.endswith(path_name):
-                            content = zf.read(name)
-                            excel_data = pd.read_excel(BytesIO(content))
-                            html = excel_data.to_html(index=False, header=True)
-                            self.chart_list[chart_idx - 1]["content"] = self._minify_html(html)
+            try:
+                chart_part = chart_rel.target_part
+                chart_xml = chart_part.blob
+            except Exception as e:
+                logger.warning(f"Warning: chart XML cannot be loaded: {e}")
+                continue
+
+            workbook_bytes = None
+            try:
+                for rel in chart_part.rels.values():
+                    if rel.reltype in package_rel_types:
+                        workbook_bytes = rel.target_part.blob
+                        break
+            except Exception as e:
+                logger.warning(f"Warning: chart workbook cannot be loaded: {e}")
+
+            try:
+                chart_html = extract_chart_html_from_ooxml(chart_xml, workbook_bytes)
+            except Exception as e:
+                logger.warning(f"Warning: chart HTML cannot be extracted: {e}")
+                continue
+            if chart_html:
+                chart_block["content"] = chart_html
 
     def _handle_textbox_content(
         self,
