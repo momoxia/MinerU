@@ -60,4 +60,5 @@ output/
 mineru.json
 mineru.json.bak
 
-.claude/
+.claude/*
+!.claude/skills/
