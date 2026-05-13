@@ -1000,7 +1000,8 @@ def _has_meaningful_text(block) -> bool:
 def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index=None, page_size=None):
     para_type = para_block['type']
     para_content = {}
-    if para_type in [BlockType.TEXT, BlockType.LIST, BlockType.INDEX, BlockType.ABSTRACT,
+    if para_type in [BlockType.TEXT, BlockType.LIST, BlockType.INDEX,
+                     BlockType.ABSTRACT, BlockType.REF_TEXT,
                      BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE,
                      BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE,
                      BlockType.CHART_CAPTION, BlockType.CHART_FOOTNOTE,

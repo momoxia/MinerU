@@ -890,7 +890,7 @@ def _build_bbox(para_bbox, page_size):
 def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index=None, page_size=None):
     para_type = para_block['type']
     para_content = {}
-    if para_type in [BlockType.TEXT, BlockType.LIST, BlockType.INDEX,
+    if para_type in [BlockType.TEXT, BlockType.INDEX,
                      BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE,
                      BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE,
                      BlockType.CHART_CAPTION, BlockType.CHART_FOOTNOTE,
@@ -898,6 +898,19 @@ def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index
         para_content = {
             'type': ContentType.TEXT,
             'text': merge_para_with_text(para_block),
+        }
+    elif para_type == BlockType.LIST:
+        # VLM-emitted LIST blocks have nested `blocks` (each list item with its own
+        # `lines`), no top-level `lines`. Match draw_bbox's single-slot treatment by
+        # concatenating items into one text entry.
+        items = []
+        for item in para_block.get('blocks', []):
+            item_text = merge_para_with_text(item, escape_text_block_prefix=False)
+            if item_text.strip():
+                items.append(item_text)
+        para_content = {
+            'type': ContentType.TEXT,
+            'text': '\n'.join(items),
         }
     elif para_type == BlockType.DISCARDED:
         para_content = {
