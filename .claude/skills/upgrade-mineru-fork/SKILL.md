@@ -1,6 +1,6 @@
 ---
 name: upgrade-mineru-fork
-description: Upgrade this MinerU fork (at /mnt/sda/xdzheng/lib/MinerU, branch *-dev) to a newer upstream opendatalab/MinerU version. Three phases — merge upstream tag while preserving local fixes; rebuild docker + sync mineru.json model snapshot paths; run tests/regression to verify the fork's layout↔content_list alignment guarantee still holds. Invoke when the user says "upgrade mineru", "bump to X.Y.Z", "merge upstream", or "sync from opendatalab".
+description: Upgrade this MinerU fork (at /mnt/sda/xdzheng/lib/MinerU, branch *-dev) to a newer upstream opendatalab/MinerU version. Five phases — (0) branch strategy: same dev for patch bumps, archive+fork new dev for significant bumps; (1) merge upstream tag while preserving local REF_TEXT/LIST fixes; (2) rebuild docker + sync mineru.json model snapshot paths; (3) run tests/regression to verify layout↔content_list alignment; (4) optional merge back to fork's main 2.7-dev or cherry-pick to upstream PR. Invoke when the user says "upgrade mineru", "bump to X.Y.Z", "merge upstream", "sync from opendatalab", or asks about the version-track / dev-branch workflow.
 ---
 
 # Upgrade MinerU Fork — End-to-End Runbook
@@ -13,6 +13,68 @@ The fork carries **two local fixes** that upstream does not have. They live in t
 - [mineru/backend/vlm/vlm_middle_json_mkcontent.py](../../mineru/backend/vlm/vlm_middle_json_mkcontent.py) — `para_to_standard_format_v2`, near line 893-913: `BlockType.LIST` is a **separate `elif` branch** that iterates `para_block['blocks']` (not lumped with TEXT). **If upstream re-collapses LIST into the TEXT branch, re-split it.**
 
 If either fix gets lost, the regression suite will catch it in phase 3 with very specific failure lines (search the commit `9def0c80` or the [3.1.5 regression findings memory](../../../../home/ubuntu/.claude/projects/-mnt-sda-xdzheng-lib-MinerU/memory/regression_3_1_5_findings.md) for the exact patches).
+
+---
+
+## Phase 0 — Branching decision (do this **before** Phase 1)
+
+The fork uses long-lived **version-track branches** named `<X.Y.Z>-dev`. The history shows two patterns; pick one based on the size of the bump:
+
+| Bump kind | Pattern | When |
+|---|---|---|
+| **Patch / minor** (e.g. `3.1.5 → 3.1.6`) | **Merge tag into the same `*-dev` branch** | Most upgrades. No new branch, no archive tag. Light. |
+| **Significant** (new model, new API surface, broken downstream contract) | **Archive current dev, fork a new `<NEW>-dev` from it, merge tag there** | Pattern used for `3.0.9 → 3.1.5`: `archive/3.0.9` tag pins the old dev tip, then `3.1.5-dev` is created from that point. |
+
+How to tell which: look at upstream's release notes — if any of these moved, prefer the significant-bump path:
+- VLM model identifier or major version (`MinerU2.5-Pro-*` → `MinerU2.6-*`)
+- A backend renamed/removed
+- `mineru.json.config_version` bumped
+- vLLM major version bumped in `pyproject.toml`
+
+### 0.1 If significant — archive current dev, fork a new dev branch
+
+Working directory: `/mnt/sda/xdzheng/lib/MinerU`
+
+```bash
+# Make sure local dev branch is in sync with origin and clean
+git checkout <current>-dev          # e.g. 3.1.5-dev
+git pull --ff-only
+git status                          # clean
+
+# Tag the current dev tip so the old state is recoverable by name
+git tag archive/<current>           # e.g. archive/3.1.5
+git push origin archive/<current>
+
+# Fork the new dev branch from the same tip
+NEW=<X.Y.Z>-dev                     # e.g. 3.1.6-dev
+git checkout -b "$NEW" "archive/<current>"
+git push -u origin "$NEW"
+```
+
+Now Phase 1's `git merge mineru-X.Y.Z-released` happens **on the new branch**.
+
+### 0.2 If patch / minor — keep working on the current dev branch
+
+```bash
+git checkout <current>-dev
+git pull --ff-only
+git status                          # clean
+```
+
+Phase 1's merge happens directly on this branch.
+
+### 0.3 Optional safety branch for risky upgrades
+
+Even in the patch case, if you want a try-before-you-commit safety net:
+
+```bash
+git checkout -b upgrade-attempt-<X.Y.Z> <current>-dev
+# do Phase 1, Phase 2, Phase 3 on this branch
+# if green: git checkout <current>-dev && git merge --ff-only upgrade-attempt-<X.Y.Z>
+# if broken: git checkout <current>-dev && git branch -D upgrade-attempt-<X.Y.Z>
+```
+
+This is rarely necessary because the upstream merge commit itself is a clean rollback point (`git reset --hard <pre-merge-sha>`), but useful when you want to ship the deploy & verify in parallel sessions.
 
 ---
 
@@ -231,6 +293,70 @@ git tag fork-X.Y.Z-<your-suffix>
 ```
 
 Push when ready: `git push origin <branch>` (and `--tags` if you tagged).
+
+---
+
+## Phase 4 — (Optional) Merge into fork's main (`2.7-dev`)
+
+The fork's nominal main branch is `2.7-dev` (`origin/HEAD → origin/2.7-dev`). **In practice it lags far behind the active `*-dev` track** — `git log 2.7-dev..3.1.5-dev` shows the divergence is huge, and historically no `*-dev` work has been merged back. The active dev branch *is* the production branch; `2.7-dev` is closer to a historical anchor than a target.
+
+Do **not** routinely merge dev work back to `2.7-dev`. Reserve it for:
+
+- **Cutting a fork release** that needs a stable, named branch for downstream consumers
+- **Submitting a PR** to opendatalab upstream (PRs target `2.7-dev` per the project's CLAUDE.md / env note, though this is convention, not enforced)
+- **Major fork-level milestones** the team wants to mark on the main line
+
+### 4.1 If merging back is the goal
+
+```bash
+# From the dev branch with green tests
+git checkout <current>-dev
+git push origin <current>-dev          # make sure remote is up to date
+
+# Decide: merge commit (preserves dev history) or squash (clean single commit)?
+# History shows the fork prefers merge commits with descriptive messages.
+
+git checkout 2.7-dev
+git pull --ff-only origin 2.7-dev
+git merge --no-ff <current>-dev -m "Merge <current>-dev into 2.7-dev (fork release X.Y.Z)"
+
+# Expect conflicts — 2.7-dev is years behind; resolve by taking dev's version
+# for anything mineru/, docker/, tests/, mineru.json, version.py.
+# Old 2.7-era files that no longer exist on dev should be deleted on 2.7-dev too.
+
+# Re-run Phase 3 from this branch state — the working tree just changed,
+# the test results may have shifted.
+bash tests/regression/run.sh --save-artifacts tests/regression/_artifacts
+```
+
+### 4.2 Pre-merge checklist
+
+Before pulling the merge trigger, all of these should be true:
+
+- [ ] Phase 3 was green on `<current>-dev` (don't merge red into main)
+- [ ] `mineru/version.py` matches the upstream tag (Phase 1.5 ran)
+- [ ] No business-only commits in the dev branch you're about to merge (`demo/misumi/` data, internal notes) — if there are, either filter them out or accept they end up on main
+- [ ] Push branch first, so origin sees both sides before the merge
+
+### 4.3 If preparing a PR to opendatalab/MinerU upstream
+
+This is a different beast — you almost never want to PR the whole dev branch (it contains fork-specific stuff like `demo/misumi/`, our two REF_TEXT/LIST fixes, the regression harness, etc.). Instead:
+
+```bash
+# Create a focused topic branch from upstream/dev (not from our fork's main)
+git fetch upstream
+git checkout -b upstream-pr-<topic> upstream/dev
+
+# Cherry-pick only the upstreamable commits
+git cherry-pick <sha-of-bug-fix>     # e.g. our REF_TEXT/LIST fix from 9def0c80
+# resolve any conflicts that come from upstream not having our context
+
+# Push to origin (your fork), open PR from there to opendatalab/MinerU
+git push -u origin upstream-pr-<topic>
+gh pr create --base dev --repo opendatalab/MinerU --title "..." --body "..."
+```
+
+The regression harness, business samples, and skill files **do not** belong in an upstream PR — they're fork concerns. Only bug fixes / spec-compliant features have a chance of landing.
 
 ---
 
