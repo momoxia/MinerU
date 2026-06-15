@@ -210,7 +210,8 @@ def health_check(api_url: str, timeout: float = 5.0) -> dict:
 
 
 def submit_parse(api_url: str, sample_path: Path, backend: str,
-                 parse_method: str, lang: str, timeout: float) -> bytes:
+                 parse_method: str, lang: str, timeout: float,
+                 vlm_server_url: Optional[str] = None) -> bytes:
     url = f"{api_url.rstrip('/')}/file_parse"
     data = {
         "backend": backend,
@@ -222,6 +223,9 @@ def submit_parse(api_url: str, sample_path: Path, backend: str,
         "return_images": "false",
         "response_format_zip": "true",
     }
+    # `*-http-client` backends need a server_url; harmless to send for others.
+    if vlm_server_url and "-http-client" in backend:
+        data["server_url"] = vlm_server_url
     with sample_path.open("rb") as fh:
         files = [("files", (sample_path.name, fh, "application/octet-stream"))]
         r = requests.post(url, data=data, files=files, timeout=timeout)
@@ -254,13 +258,15 @@ def extract_zip(zip_bytes: bytes) -> dict[str, dict]:
 
 def run_case(api_url: str, sample_name: str, sample_path: Path,
              backend: str, parse_method: str, lang: str, timeout: float,
-             save_dir: Optional[Path]) -> CaseResult:
+             save_dir: Optional[Path],
+             vlm_server_url: Optional[str] = None) -> CaseResult:
     res = CaseResult(sample=sample_name, backend=backend, parse_method=parse_method)
     is_office = sample_path.suffix.lower() in OFFICE_SUFFIXES
 
     start = time.time()
     try:
-        zip_bytes = submit_parse(api_url, sample_path, backend, parse_method, lang, timeout)
+        zip_bytes = submit_parse(api_url, sample_path, backend, parse_method, lang, timeout,
+                                 vlm_server_url=vlm_server_url)
     except Exception as exc:
         res.status = "error"
         res.error = str(exc)[:600]
@@ -401,6 +407,10 @@ def main():
                     help='Comma list of "backend:method" pairs')
     ap.add_argument("--office-backend", default="hybrid-auto-engine",
                     help="Backend used for office docs (single run)")
+    ap.add_argument("--vlm-server-url",
+                    default=os.getenv("MINERU_VLM_SERVER_URL"),
+                    help='server_url for *-http-client backends '
+                         '(env: MINERU_VLM_SERVER_URL)')
     ap.add_argument("--lang", default="ch",
                     help="lang_list value (default ch)")
     ap.add_argument("--timeout", type=float, default=1800.0,
@@ -495,6 +505,7 @@ def main():
             lang=args.lang,
             timeout=args.timeout,
             save_dir=save_dir,
+            vlm_server_url=args.vlm_server_url,
         )
         results.append(r)
         tag = r.status.upper()

@@ -243,8 +243,15 @@ def merge_para_with_text(
     img_buket_path='',
     escape_text_block_prefix=True,
 ):
+    # Defensive: composite containers (LIST/INDEX in VLM output) and the rare
+    # empty span block reach us with no top-level 'lines'. Bare indexing
+    # crashed union_make for the whole page; .get('lines', []) lets the block
+    # render to empty text and the caller proceeds. LIST/INDEX should be
+    # diverted to their own branch in para_to_standard_format_v2 before they
+    # reach this fn; this is the backstop.
+    lines = para_block.get('lines', [])
     block_text = ''
-    for line in para_block['lines']:
+    for line in lines:
         for span in line['spans']:
             if span['type'] in [ContentType.TEXT]:
                 span['content'] = full_to_half_exclude_marks(span['content'])
@@ -253,7 +260,7 @@ def merge_para_with_text(
     escape_markdown_text = para_block.get('type') != BlockType.CODE_BODY
 
     para_text = ''
-    for i, line in enumerate(para_block['lines']):
+    for i, line in enumerate(lines):
         for j, span in enumerate(line['spans']):
             span_type = span['type']
             content = ''
@@ -300,11 +307,11 @@ def merge_para_with_text(
                         ):
                             # 如果下一行的第一个span是小写字母开头，删除连字符
                             if (
-                                    i+1 < len(para_block['lines'])
-                                    and para_block['lines'][i + 1].get('spans')
-                                    and para_block['lines'][i + 1]['spans'][0].get('type') == ContentType.TEXT
-                                    and para_block['lines'][i + 1]['spans'][0].get('content', '')
-                                    and para_block['lines'][i + 1]['spans'][0]['content'][0].islower()
+                                    i + 1 < len(lines)
+                                    and lines[i + 1].get('spans')
+                                    and lines[i + 1]['spans'][0].get('type') == ContentType.TEXT
+                                    and lines[i + 1]['spans'][0].get('content', '')
+                                    and lines[i + 1]['spans'][0]['content'][0].islower()
                             ):
                                 para_text += content[:-1]
                             else:  # 如果没有下一行，或者下一行的第一个span不是小写字母开头，则保留连字符但不加空格
@@ -323,8 +330,10 @@ def mk_blocks_to_markdown(para_blocks, make_mode, formula_enable, table_enable, 
         para_type = para_block['type']
         if para_type in [BlockType.TEXT, BlockType.INTERLINE_EQUATION, BlockType.PHONETIC, BlockType.REF_TEXT]:
             para_text = merge_para_with_text(para_block, formula_enable=formula_enable, img_buket_path=img_buket_path)
-        elif para_type == BlockType.LIST:
-            for block in para_block['blocks']:
+        elif para_type in (BlockType.LIST, BlockType.INDEX):
+            # Composite container — iterate sub-blocks (each carries its own
+            # `lines`); LIST/INDEX themselves have no top-level `lines`.
+            for block in para_block.get('blocks', []):
                 item_text = merge_para_with_text(
                     block,
                     formula_enable=formula_enable,
@@ -396,13 +405,15 @@ def make_blocks_to_content_list(para_block, img_buket_path, page_idx, page_size)
             'type': para_type,
             'text': merge_para_with_text(para_block),
         }
-    elif para_type == BlockType.LIST:
+    elif para_type in (BlockType.LIST, BlockType.INDEX):
+        # Composite container — para_type preserved so downstream can tell list
+        # from index; both render their `blocks` children as list_items.
         para_content = {
             'type': para_type,
             'sub_type': para_block.get('sub_type', ''),
-            'list_items':[],
+            'list_items': [],
         }
-        for block in para_block['blocks']:
+        for block in para_block.get('blocks', []):
             item_text = merge_para_with_text(block, escape_text_block_prefix=False)
             if item_text.strip():
                 para_content['list_items'].append(item_text)
@@ -692,7 +703,7 @@ def make_blocks_to_content_list_v2(para_block, img_buket_path, page_size):
         else:
             list_type = ContentTypeV2.LIST_TEXT
         list_items = []
-        for block in para_block['blocks']:
+        for block in para_block.get('blocks', []):
             item_content = merge_para_with_text_v2(block)
             if item_content:
                 list_items.append({
@@ -703,6 +714,25 @@ def make_blocks_to_content_list_v2(para_block, img_buket_path, page_size):
             'type': ContentTypeV2.LIST,
             'content': {
                 'list_type': list_type,
+                'list_items': list_items,
+            }
+        }
+    elif para_type == BlockType.INDEX:
+        # INDEX is composite (nested `blocks`, no top-level `lines`), structured
+        # like LIST. Match pipeline's CONTENT_LIST_V2 INDEX shape so downstream
+        # rendering treats it as an index list.
+        list_items = []
+        for block in para_block.get('blocks', []):
+            item_content = merge_para_with_text_v2(block)
+            if item_content:
+                list_items.append({
+                    'item_type': 'text',
+                    'item_content': item_content,
+                })
+        para_content = {
+            'type': ContentTypeV2.INDEX,
+            'content': {
+                'list_type': ContentTypeV2.LIST_TEXT,
                 'list_items': list_items,
             }
         }
@@ -766,8 +796,11 @@ def get_body_data(para_block):
 
 
 def merge_para_with_text_v2(para_block):
+    # Defensive (see merge_para_with_text): tolerate composite/empty blocks
+    # that arrive without 'lines'.
+    lines = para_block.get('lines', [])
     block_text = ''
-    for line in para_block['lines']:
+    for line in lines:
         for span in line['spans']:
             if span['type'] in [ContentType.TEXT]:
                 span['content'] = full_to_half_exclude_marks(span['content'])
@@ -776,7 +809,7 @@ def merge_para_with_text_v2(para_block):
 
     para_content = []
     para_type = para_block['type']
-    for i, line in enumerate(para_block['lines']):
+    for i, line in enumerate(lines):
         for j, span in enumerate(line['spans']):
             span_type = span['type']
             if span.get("content", '').strip():
@@ -810,11 +843,11 @@ def merge_para_with_text_v2(para_block):
                         ):
                             # 如果下一行的第一个span是小写字母开头，删除连字符
                             if (
-                                    i + 1 < len(para_block['lines'])
-                                    and para_block['lines'][i + 1].get('spans')
-                                    and para_block['lines'][i + 1]['spans'][0].get('type') == ContentType.TEXT
-                                    and para_block['lines'][i + 1]['spans'][0].get('content', '')
-                                    and para_block['lines'][i + 1]['spans'][0]['content'][0].islower()
+                                    i + 1 < len(lines)
+                                    and lines[i + 1].get('spans')
+                                    and lines[i + 1]['spans'][0].get('type') == ContentType.TEXT
+                                    and lines[i + 1]['spans'][0].get('content', '')
+                                    and lines[i + 1]['spans'][0]['content'][0].islower()
                             ):
                                 span_content = span['content'][:-1]
                             else:  # 如果没有下一行，或者下一行的第一个span不是小写字母开头，则保留连字符但不加空格
@@ -890,7 +923,7 @@ def _build_bbox(para_bbox, page_size):
 def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index=None, page_size=None):
     para_type = para_block['type']
     para_content = {}
-    if para_type in [BlockType.TEXT, BlockType.INDEX,
+    if para_type in [BlockType.TEXT,
                      BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE,
                      BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE,
                      BlockType.CHART_CAPTION, BlockType.CHART_FOOTNOTE,
@@ -899,10 +932,12 @@ def para_to_standard_format_v2(para_block, img_buket_path, page_idx, block_index
             'type': ContentType.TEXT,
             'text': merge_para_with_text(para_block),
         }
-    elif para_type == BlockType.LIST:
-        # VLM-emitted LIST blocks have nested `blocks` (each list item with its own
-        # `lines`), no top-level `lines`. Match draw_bbox's single-slot treatment by
-        # concatenating items into one text entry.
+    elif para_type in (BlockType.LIST, BlockType.INDEX):
+        # VLM emits LIST and INDEX as composite containers with nested `blocks`
+        # (each child has its own `lines`) and no top-level `lines`. Match
+        # draw_bbox's single-slot treatment by concatenating children into one
+        # text entry — keeps content_list ids aligned with layout numbering
+        # (draw_bbox.layout_bbox_list also treats LIST/INDEX as single slots).
         items = []
         for item in para_block.get('blocks', []):
             item_text = merge_para_with_text(item, escape_text_block_prefix=False)
