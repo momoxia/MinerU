@@ -18,9 +18,7 @@ Keep `__fork_revision__` and `fork-version.txt` in sync via
 
 from mineru.version import __version__
 
-__fork_revision__ = 1
-
-
+__fork_revision__ = 2
 def version_label() -> str:
     """Return the deployed fork version label, e.g. '3.1.5-fork.1'."""
     return f"{__version__}-fork.{__fork_revision__}"
