@@ -7,12 +7,29 @@ description: Upgrade this MinerU fork (at /mnt/sda/xdzheng/lib/MinerU, branch `m
 
 This fork's headline guarantee is: **`*_layout.pdf` numbering == `*_content_list.json` `id`** (per-page). Every upgrade must end with `tests/regression/run.sh` green or the guarantee is broken.
 
-The fork carries **two local fixes** that upstream does not have. They live in two narrow regions and must survive every merge:
+The fork carries **local fixes and knobs** that upstream does not have. They live in narrow, well-bounded regions and must survive every merge:
+
+**mkcontent fixes (these MUST be present or downstream is broken):**
 
 - [mineru/backend/pipeline/pipeline_middle_json_mkcontent.py](../../mineru/backend/pipeline/pipeline_middle_json_mkcontent.py) — `para_to_standard_format_v2`, near line 1003: `BlockType.REF_TEXT` is in the TEXT-mapping `if` list. **If upstream's version doesn't list REF_TEXT, restore it.**
-- [mineru/backend/vlm/vlm_middle_json_mkcontent.py](../../mineru/backend/vlm/vlm_middle_json_mkcontent.py) — `para_to_standard_format_v2`, near line 893-913: `BlockType.LIST` is a **separate `elif` branch** that iterates `para_block['blocks']` (not lumped with TEXT). **If upstream re-collapses LIST into the TEXT branch, re-split it.**
+- [mineru/backend/vlm/vlm_middle_json_mkcontent.py](../../mineru/backend/vlm/vlm_middle_json_mkcontent.py) — multiple sites need INDEX treated as a composite container (same structural pattern as LIST):
+  - `para_to_standard_format_v2` (~line 893-913): `elif para_type in (BlockType.LIST, BlockType.INDEX):` (NOT lumped with TEXT)
+  - `mk_blocks_to_markdown`, `make_blocks_to_content_list`, `make_blocks_to_content_list_v2` — each has a LIST/INDEX joint elif
+  - `merge_para_with_text` and `merge_para_with_text_v2` — defensive `lines = para_block.get('lines', [])` at the top (backstop against unknown composite types)
 
-If either fix gets lost, the regression suite catches it in phase 3 with very specific failure lines (see the [3.1.5 regression findings memory](../../../../home/ubuntu/.claude/projects/-mnt-sda-xdzheng-lib-MinerU/memory/regression_3_1_5_findings.md) for the exact patches; canonical fix commit is `9def0c80`).
+Canonical fix commits: `9def0c80` (REF_TEXT + LIST + regression suite), `fed2159d` (INDEX + defensive `.get('lines')`). If either fix is lost, the regression suite catches it in phase 3 with very specific failure lines (see the [3.1.5 regression findings memory](../../../../home/ubuntu/.claude/projects/-mnt-sda-xdzheng-lib-MinerU/memory/regression_3_1_5_findings.md) for the exact patches).
+
+**Fork-only env-var knobs (upstream-file edits, one-line each):**
+
+| Env var | File | Default | Purpose |
+|---|---|---|---|
+| `MINERU_VLM_IMAGE_ANALYSIS` | [vlm_analyze.py](../../mineru/backend/vlm/vlm_analyze.py) ~line 237 | `True` | When `False`, predictor skips VLM chart→table transcription. `<details><summary>…</summary>` blocks disappear from markdown; chart entries get `type=image` (just `img_path`, no transcribed data). Set on the **client** (mineru-api / mkp-api / mkp-train), **NOT** the VLM server. |
+
+Pattern (same as upstream's `MINERU_VLM_TABLE_ENABLE` / `MINERU_VLM_FORMULA_ENABLE`):
+```python
+image_analysis=os.getenv("MINERU_VLM_IMAGE_ANALYSIS", "True").lower() == "true",
+```
+`os` is already imported at top of file. Bare `True` ↔ env-gated keeps default behavior identical. On upstream merge, expect a 1-line conflict at this site — keep our env-gated form, merge in any upstream-renamed flag.
 
 The fork's **version metadata layout** (see [FORK_VERSIONING.md](../../FORK_VERSIONING.md)):
 - [mineru/version.py](../../mineru/version.py) — pure upstream value, auto-managed by [update_version.py](../../update_version.py). Never hand-edit.

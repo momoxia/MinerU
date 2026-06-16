@@ -234,7 +234,12 @@ class ModelSingleton:
                     max_retries=max_retries,
                     retry_backoff_factor=retry_backoff_factor,
                     enable_table_formula_eq_wrap=True,
-                    image_analysis=True,
+                    # Fork-only knob: env-gated to let mkp-api / mkp-train turn
+                    # off VLM chart→table transcription (the <details><summary>
+                    # ...</summary>...</details> blocks). Default 'True' keeps
+                    # upstream behavior. Mirrors the MINERU_VLM_TABLE_ENABLE /
+                    # MINERU_VLM_FORMULA_ENABLE pattern used in union_make.
+                    image_analysis=os.getenv("MINERU_VLM_IMAGE_ANALYSIS", "True").lower() == "true",
                     enable_cross_page_table_merge=True,
                 )
                 predictor._mineru_runtime_handles = {
